@@ -173,6 +173,13 @@
   #sourceList label.check.skipped { opacity: 0.6; }
   #sourceList code { font-family: var(--mono); font-size: 0.75rem; color: var(--muted); }
   .settings-status { font-size: 0.82rem; color: var(--muted); }
+  .pdf-tag { font-size: 0.72rem; padding: 0 6px; border-radius: 100px; border: 1px solid var(--border); white-space: nowrap; }
+  .text-link { color: var(--muted); }
+  .model-line { color: var(--muted); font-size: 0.82rem; margin: -2px 0 8px; min-height: 1.1em; }
+  .model-line.err { color: var(--err); }
+  .moved { font-size: 0.72rem; padding: 0 6px; border-radius: 100px; border: 1px solid var(--border); margin-left: 4px; white-space: nowrap; }
+  .moved.up { color: var(--ok); border-color: var(--ok-border); }
+  .moved.down { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -186,6 +193,7 @@
   </form>
 
   <div class="meta-line" id="queryLine"></div>
+  <div class="model-line" id="modelLine" aria-live="polite"></div>
   <div class="badges" id="badges" role="group" aria-label="Filter by source"></div>
   <div class="filter-line" id="filterLine"></div>
   <div id="notice"></div>
@@ -200,6 +208,9 @@
     </div>
     <label class="check"><input type="checkbox" id="thumbsInput">
       <div>Show thumbnails <span>(loads each displayed article in the background to find its first image: up to 8 extra page reads per search, after the results appear)</span></div>
+    </label>
+    <label class="check"><input type="checkbox" id="rerankInput">
+      <div>Reorder results with the on-device model <span>(a small relevance model, about 23 MB, downloaded from the Prepper Disk once and run on this device. Results appear first, then move into the model's order. Turn off on very old phones.)</span></div>
     </label>
     <label for="serverInput">Kiwix server</label>
     <div class="settings-actions" style="margin-top:0">
@@ -240,6 +251,15 @@
     <div class="help">
       Ties go to the more on-topic title, then the source's own ranking, then source name. Nothing depends on
       timing, so the same question always gives the same order.
+    </div>
+    <div class="help">
+      With the on-device model turned on (Settings), the top 24 results from the steps above are then read by a
+      small relevance model (MiniLM cross-encoder). It compares your whole question, as typed, with each
+      result's title and text, and gives each a relevance score. The final order combines that score with
+      the keyword score above, so the emergency boosts and penalties still count. The model only reorders:
+      it never writes or changes text. It runs on your device, not the Prepper Disk, and gives the same
+      scores every time, so the final order is still the same for the same question. "Show keyword order"
+      lets you compare.
     </div>
   </details>
 </div>
@@ -285,6 +305,35 @@
   // excerpts and can miss a word by bad luck.
   const MISSING_WORDS_PENALTY = 4.0;
   const DISAMBIG_PENALTY = 4.0;         // always
+
+  // PDF library: a ZIM built by pdf2zim.py holds one article per PDF page, at
+  // <zim>/<file>/p<NNNN>.html, titled "<Book title>, page N". A hit there links
+  // straight to that page of the original PDF instead of the text article.
+  const PDF_HIT = /\/content\/pdf-library[^/]*\/([^/]+)\/p0*(\d+)\.html$/;
+  const PDF_BOOK = /^pdf-library/;                 // ZIM names that are PDF libraries
+  const PDF_FILES = "/pdfs/";                      // where the PDFs are served
+  const PDF_VIEWER = "/pdfjs/web/viewer.html";     // hosted PDF.js viewer; "" = the browser's own PDF viewer
+  // Every page of a book shares the book's title, so a title match says "right
+  // book", not "right page". It counts for this much of a normal title match.
+  const PDF_TITLE_FACTOR = 0.5;
+
+  // On-device reranking model (MiniLM cross-encoder). Files are served from
+  // folders next to this page, so nothing is fetched from the internet:
+  //   lib/     Transformers.js + the plain WebAssembly runtime
+  //            (ort-wasm-simd-threaded.mjs and .wasm, not the .jsep ones)
+  //   models/  Xenova/ms-marco-MiniLM-L-6-v2 (fetched once with get-model.sh)
+  const RERANK_BY_DEFAULT = true;       // the per-browser setting starts from this
+  const MODEL_LIB = "lib/transformers.min.js";
+  const MODEL_DIR = "models/";
+  const MODEL_ID = "Xenova/ms-marco-MiniLM-L-6-v2";
+  const RERANK_POOL = 24;               // top keyword-ranked results the model reads
+  const RERANK_BATCH = 8;               // question/result pairs scored per model call
+  const RERANK_PASSAGE_CHARS = 600;     // title + snippet text given to the model, per result
+  // Final score = model score + this x keyword score. Model scores run from
+  // about -11 (unrelated) to +10 (direct answer), keyword scores from about -8
+  // to +13, so the model leads and the keyword signals (exact title, emergency
+  // source, disambiguation...) still break close calls.
+  const KEYWORD_BLEND = 0.4;
 
   // Searches containing any of these phrases are treated as first aid /
   // emergency searches. Matched on whole words, after plural stripping.
@@ -699,9 +748,27 @@
     }
   }
 
+  // { file, page } when the link is a page of a PDF-library ZIM, else null.
+  function pdfHit(link) {
+    const m = PDF_HIT.exec(String(link || "").split(/[?#]/)[0]);
+    return m ? { file: decodeURIComponent(m[1]), page: Number(m[2]) } : null;
+  }
+
+  // Deep link to that page of the original PDF. The hosted viewer behaves the
+  // same on every device; "#page=N" alone is not honoured by all phone browsers.
+  function pdfPageUrl(pdf) {
+    const file = PDF_FILES + encodeURIComponent(pdf.file) + ".pdf";
+    return PDF_VIEWER
+      ? `${PDF_VIEWER}?file=${encodeURIComponent(file)}#page=${pdf.page}`
+      : `${file}#page=${pdf.page}`;
+  }
+
   // One list of title hits per source (same order as endpoints), across all variants.
   function fanOutSuggest(terms, endpoints, server) {
     return Promise.all(endpoints.map(async ep => {
+      // PDF pages are all titled "<Book>, page N": a title lookup would only
+      // return arbitrary pages of a book whose title matches.
+      if (PDF_BOOK.test(ep.book)) return [];
       const lists = await Promise.all(terms.map(t => suggestOne(ep, t, server)));
       return [].concat(...lists);
     }));
@@ -774,15 +841,17 @@
         const snippetTokens = contentTerms(item.snippet);
 
         // Score against whichever variant ("cpr" or "cardiopulmonary resuscitation") fits best.
+        const isPdf = !!pdfHit(item.link);
+        const titleFactor = isPdf ? PDF_TITLE_FACTOR : 1;
         let best = null;
         for (const v of variants) {
           const titleCov = coverage(v, titleTokens);
           const phraseHit = phrase(v, titleTokens);
           const snippetCov = coverage(v, snippetTokens);
-          const s = TITLE_COVERAGE_WEIGHT * titleCov + TITLE_PHRASE_WEIGHT * phraseHit + SNIPPET_COVERAGE_WEIGHT * snippetCov;
+          const s = titleFactor * (TITLE_COVERAGE_WEIGHT * titleCov + TITLE_PHRASE_WEIGHT * phraseHit) + SNIPPET_COVERAGE_WEIGHT * snippetCov;
           if (!best || s > best.s) best = { s, v, titleCov, phraseHit, snippetCov };
         }
-        const exact = item.exactTitle || variants.some(v => exactTitle(v, titleTokens)) ? 1 : 0;
+        const exact = !isPdf && (item.exactTitle || variants.some(v => exactTitle(v, titleTokens))) ? 1 : 0;
         // The boost is for relevant results from trusted sources: the title must
         // share a search word, or the snippet must contain all of them.
         const prioHit = prioSource && (best.titleCov > 0 || best.snippetCov === 1) ? 1 : 0;
@@ -812,6 +881,7 @@
         if (disambig) notes.push("disambiguation, moved down");
         if (media) notes.push(mediaMatch[1].toLowerCase() + " page, moved down");
         if (missing > 0) notes.push(`missing ${Math.round(missing * 100)}% of search words`);
+        if (isPdf) notes.push("book page, title counts half");
         scored.push({
           ...item,
           src: item,  // the source's own copy, for updates after a redirect
@@ -839,7 +909,7 @@
   // Stored per browser: server override, thumbnails on/off, and the sources
   // this user unticked (by ZIM key, so the choice survives ZIM upgrades).
   function defaultConfig() {
-    return { server: "", thumbnails: true, disabled: [] };
+    return { server: "", thumbnails: true, rerank: RERANK_BY_DEFAULT, disabled: [] };
   }
 
   function loadConfig() {
@@ -850,6 +920,7 @@
         return {
           server: typeof cfg.server === "string" ? cfg.server : "",
           thumbnails: cfg.thumbnails !== false,
+          rerank: typeof cfg.rerank === "boolean" ? cfg.rerank : RERANK_BY_DEFAULT,
           disabled: Array.isArray(cfg.disabled) ? cfg.disabled : []
         };
       }
@@ -1135,9 +1206,15 @@
       const wc = r.wordCount ? ` · ${escapeHtml(r.wordCount)} words` : "";
       const where = r.via === "title" ? "title match" : `#${r.rank}`;
       const via = r.redirectedFrom ? ` · found as "${escapeHtml(r.redirectedFrom)}"` : "";
+      // A page of a PDF book opens the book itself at that page; the text
+      // version stays one click away.
+      const pdf = pdfHit(r.link);
       const title = r.link
-        ? `<a href="${escapeHtml(r.link)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>`
+        ? `<a href="${escapeHtml(pdf ? pdfPageUrl(pdf) : r.link)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>`
         : escapeHtml(r.title);
+      const pdfNote = pdf
+        ? ` · <span class="pdf-tag">PDF page ${pdf.page}</span> · <a class="text-link" href="${escapeHtml(r.link)}" target="_blank" rel="noopener">text of this page</a>`
+        : "";
       let snippet;
       if (hasSnippet(r)) snippet = `<div class="result-snippet">${highlight(r.snippet, highlightTerms)}</div>`;
       else if (r.link) snippet = `<div class="result-snippet none pending" data-for="${escapeHtml(r.link)}">Loading preview…</div>`;
@@ -1145,11 +1222,18 @@
       const thumb = config.thumbnails && r.link
         ? `<div class="result-thumb" data-for="${escapeHtml(r.link)}"></div>`
         : "";
+      let moved = "";
+      if (typeof r.moved === "number" && r.moved !== 0) {
+        moved = r.moved > 0
+          ? `<span class="moved up" title="Moved up by the on-device model">model ↑${r.moved}</span>`
+          : `<span class="moved down" title="Moved down by the on-device model">model ↓${-r.moved}</span>`;
+      }
+      const modelNote = typeof r.modelScore === "number" ? ` · model ${r.modelScore.toFixed(1)}` : "";
       return `<li class="result">
           <div class="result-body">
             <div class="result-title">${title}</div>
-            <div class="result-meta">${escapeHtml(r.endpoint)} ${where}${via}${wc}</div>
-            <div class="result-match">${escapeHtml(r.explain)}</div>
+            <div class="result-meta">${escapeHtml(r.endpoint)} ${where}${via}${wc}${pdfNote}${moved}</div>
+            <div class="result-match">${escapeHtml(r.explain + modelNote)}</div>
             ${snippet}
           </div>
           ${thumb}
@@ -1213,6 +1297,7 @@
   function fillSettingsForm() {
     $("serverInput").value = config.server;
     $("thumbsInput").checked = config.thumbnails;
+    $("rerankInput").checked = config.rerank;
   }
 
   // Question and filter live in the URL (#q=...&src=...) so results can be
@@ -1228,13 +1313,323 @@
     return { question: (p.get("q") || "").trim(), source: p.get("src") || null };
   }
 
+  // ---------------------------------------------------------------------
+  // 7a. On-device reranking. Loads the model on first use, scores the
+  //     question against the top RERANK_POOL keyword results, and blends
+  //     the scores in. Any failure leaves the keyword order in place.
+  // ---------------------------------------------------------------------
+  let modelPromise = null;
+  let modelInfo = "";  // e.g. "24 results scored in 850 ms"
+
+  function setModelLine(html, isErr) {
+    $("modelLine").innerHTML = html;
+    $("modelLine").classList.toggle("err", !!isErr);
+  }
+
+  // The model runs in a background thread (a Web Worker), so loading and
+  // scoring never freeze the page. This function is the worker's whole
+  // program: it is turned into text and started as its own script, so it
+  // must not use anything from the rest of this page.
+  function rerankWorkerMain() {
+    let ready = null;     // resolves to { tokenizer, model }
+    let latest = 0;       // newest scoring request; older ones are dropped
+    let queue = Promise.resolve();
+
+    // The WebAssembly runtime is fetched here and re-labelled with the right
+    // file type, so it works even if the web server doesn't know .mjs.
+    async function fetchRuntimeFile(url, type) {
+      const name = url.split("/").pop();
+      let res;
+      try { res = await fetch(url); } catch (e) { throw new Error("could not fetch " + name); }
+      if (!res.ok) throw new Error(name + " not found (HTTP " + res.status + "). Check that the lib folder is next to this page.");
+      const buf = await res.arrayBuffer();
+      const head = new Uint8Array(buf.slice(0, 64));
+      if (type === "application/wasm") {
+        if (!(head[0] === 0 && head[1] === 0x61 && head[2] === 0x73 && head[3] === 0x6d)) {
+          throw new Error(name + " is not a WebAssembly file (probably an error page). Check the lib folder.");
+        }
+      } else if (/^\s*</.test(new TextDecoder().decode(head))) {
+        throw new Error(name + " came back as a web page, not the script (probably an error page). Check the lib folder.");
+      }
+      return URL.createObjectURL(new Blob([buf], { type }));
+    }
+
+    const stage = text => self.postMessage({ type: "stage", text });
+
+    async function init(m) {
+      stage("loading the library");
+      const T = await import(m.lib);
+      stage("loading the runtime");
+      // Use the plain CPU-only runtime, NOT the ".jsep" one Transformers.js
+      // loads by default. The .jsep build is for GPU use and contains a few
+      // huge functions that send Safari's optimising compiler into a spiral
+      // (minutes of CPU and gigabytes of memory, on every iPhone and iPad
+      // browser too). The plain build gives identical scores, is half the
+      // size, and runs at full speed in Safari, Chrome and Firefox.
+      const [mjs, wasm] = await Promise.all([
+        fetchRuntimeFile(new URL("ort-wasm-simd-threaded.mjs", m.lib).href, "text/javascript"),
+        fetchRuntimeFile(new URL("ort-wasm-simd-threaded.wasm", m.lib).href, "application/wasm")
+      ]);
+      T.env.backends.onnx.wasm.wasmPaths = { mjs, wasm };
+      T.env.allowRemoteModels = false;  // never reach for the internet
+      T.env.allowLocalModels = true;
+      T.env.localModelPath = m.models;
+      const progress_callback = p => {
+        if (!/\.onnx$/.test(p.file || "")) return;
+        if (p.status === "progress" && p.total) {
+          self.postMessage({ type: "progress", loaded: p.loaded, total: p.total });
+        } else if (p.status === "done") {
+          stage("preparing the model");
+        }
+      };
+      stage("loading the model files");
+      const [tokenizer, model] = await Promise.all([
+        T.AutoTokenizer.from_pretrained(m.modelId),
+        T.AutoModelForSequenceClassification.from_pretrained(m.modelId, { dtype: "q8", device: "wasm", progress_callback })
+      ]);
+      return { tokenizer, model };
+    }
+
+    async function score(m) {
+      if (m.id !== latest) { self.postMessage({ type: "cancelled", id: m.id }); return; }
+      const { tokenizer, model } = await ready;
+      const scores = [];
+      for (let i = 0; i < m.passages.length; i += m.batch) {
+        if (m.id !== latest) { self.postMessage({ type: "cancelled", id: m.id }); return; }
+        const chunk = m.passages.slice(i, i + m.batch);
+        const features = tokenizer(new Array(chunk.length).fill(m.question), {
+          text_pair: chunk, padding: true, truncation: true, max_length: 256
+        });
+        const { logits } = await model(features);
+        for (let k = 0; k < chunk.length; k++) scores.push(logits.data[k]);
+        self.postMessage({ type: "batch", id: m.id, done: scores.length, total: m.passages.length });
+      }
+      self.postMessage({ type: "scores", id: m.id, scores });
+    }
+
+    self.onmessage = e => {
+      const m = e.data;
+      if (m.type === "init") {
+        ready = init(m);
+        ready.then(() => self.postMessage({ type: "ready" }),
+                   err => self.postMessage({ type: "error", message: String((err && err.message) || err) }));
+      } else if (m.type === "score") {
+        latest = m.id;  // set at once, so a running request stops at its next batch
+        queue = queue.then(() => score(m)).catch(err =>
+          self.postMessage({ type: "error", id: m.id, message: String((err && err.message) || err) }));
+      }
+    };
+  }
+
+  // Starts the worker on first use. Resolves to { score(question, passages) },
+  // which resolves to one score per passage, or null if a newer request
+  // replaced it.
+  // What the model is doing right now, shown as a status line that ticks
+  // every quarter second with the elapsed time. `last` is when the worker
+  // last reported progress; the watchdog gives up after MODEL_STALL_MS of silence.
+  const MODEL_STALL_MS = 45000;
+  const modelStatus = { phase: null, stage: "", done: 0, total: 0, started: 0, last: 0, timer: null, onStall: null };
+
+  function secs(ms) { return (ms / 1000).toFixed(1) + " s"; }
+
+  function setModelPhase(phase, fields) {
+    Object.assign(modelStatus, fields || {});
+    const now = performance.now();
+    if (phase !== modelStatus.phase) { modelStatus.phase = phase; modelStatus.started = now; }
+    modelStatus.last = now;
+    if (phase && !modelStatus.timer) modelStatus.timer = setInterval(tickModelStatus, 250);
+    if (!phase && modelStatus.timer) { clearInterval(modelStatus.timer); modelStatus.timer = null; }
+    if (phase) tickModelStatus();
+  }
+
+  function tickModelStatus() {
+    const s = modelStatus, now = performance.now();
+    if (!s.phase) return;
+    const elapsed = secs(now - s.started);
+    if (s.phase === "loading") {
+      setModelLine(`Loading the on-device model: ${escapeHtml(s.stage)}… ${elapsed}`);
+    } else if (s.phase === "reading") {
+      setModelLine(`Reordering with the on-device model: reading the text of ${s.total} results… ${elapsed}`);
+    } else {
+      setModelLine(`Reordering with the on-device model: ${s.done} of ${s.total} results scored… ${elapsed}`);
+    }
+    // Reading result text is ordinary page loading from the Pi, not the model,
+    // so the stall timeout only covers loading and scoring.
+    if (s.phase !== "reading" && now - s.last > MODEL_STALL_MS && s.onStall) {
+      const where = s.phase === "loading" ? s.stage : `scoring (${s.done} of ${s.total} done)`;
+      s.onStall(`it stopped responding while ${where}, after ${elapsed}`);
+    }
+  }
+
+  // Starts the worker on first use. Resolves to { score(question, passages) },
+  // which resolves to one score per passage, or null if a newer request
+  // replaced it.
+  function loadModel() {
+    if (modelPromise) return modelPromise;
+    let worker = null;
+    const pending = new Map();
+    let nextId = 0;
+    modelPromise = new Promise((resolve, reject) => {
+      setModelPhase("loading", { stage: "starting" });
+      try {
+        const src = "(" + rerankWorkerMain.toString() + ")();";
+        worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })), { type: "module" });
+      } catch (e) {
+        setModelPhase(null);
+        reject(new Error("this browser can't run the model in the background"));
+        return;
+      }
+      const fail = message => {
+        setModelPhase(null);
+        modelStatus.onStall = null;
+        reject(new Error(message));
+        pending.forEach(p => p.reject(new Error(message)));
+        pending.clear();
+        worker.terminate();
+        modelPromise = null;  // start fresh on the next search
+      };
+      modelStatus.onStall = fail;
+      const api = {
+        score(question, passages) {
+          const id = ++nextId;
+          setModelPhase(null);  // restart the clock, even if a replaced search was still scoring
+          setModelPhase("scoring", { done: 0, total: passages.length });
+          return new Promise((res, rej) => {
+            pending.set(id, { resolve: res, reject: rej });
+            worker.postMessage({ type: "score", id, question, passages, batch: RERANK_BATCH });
+          });
+        }
+      };
+      worker.onmessage = e => {
+        const m = e.data;
+        if (m.type === "stage") {
+          setModelPhase("loading", { stage: m.text });
+        } else if (m.type === "progress") {
+          setModelPhase("loading", { stage: `downloading ${Math.round(m.loaded / m.total * 100)}% of ${(m.total / 1048576).toFixed(0)} MB (first time only)` });
+        } else if (m.type === "ready") {
+          setModelPhase(null);
+          resolve(api);
+        } else if (m.type === "error" && m.id === undefined) {
+          fail(m.message);
+        } else if (m.type === "batch") {
+          if (m.id === nextId) setModelPhase("scoring", { done: m.done, total: m.total });
+        } else {
+          const p = pending.get(m.id);
+          if (!p) return;
+          pending.delete(m.id);
+          if (m.id === nextId) setModelPhase(null);
+          if (m.type === "scores") p.resolve(m.scores);
+          else if (m.type === "cancelled") p.resolve(null);
+          else p.reject(new Error(m.message));
+        }
+      };
+      worker.onerror = e => { e.preventDefault(); fail((e && e.message) || "the background model thread stopped"); };
+      worker.postMessage({
+        type: "init",
+        lib: new URL(MODEL_LIB, location.href).href,
+        models: new URL(MODEL_DIR, location.href).href,
+        modelId: MODEL_ID
+      });
+    });
+    modelPromise.catch(() => {});
+    return modelPromise;
+  }
+
+  // Text the model reads for one result: title plus snippet, or the article's
+  // first paragraph when there's no usable snippet (title hits, WikiHow junk).
+  async function passageFor(item) {
+    let body = hasSnippet(item) ? item.snippet : "";
+    if (!body && item.link) {
+      const info = await infoFor(item.link);
+      body = info.preview || "";
+    }
+    return (cleanTitle(item.title) + ". " + body).slice(0, RERANK_PASSAGE_CHARS);
+  }
+
+  // Blends model scores into the keyword ranking. Results the model hasn't
+  // scored keep their keyword order, after the scored ones.
+  function applyModelScores(search) {
+    const base = search.baseRanked;
+    const scores = search.modelScores;
+    const scored = [], rest = [];
+    base.forEach((r, i) => {
+      const m = scores.get(r.src);
+      const copy = { ...r, basePos: i, modelScore: m ? m.score : undefined, moved: undefined };
+      (m ? scored : rest).push(copy);
+    });
+    if (!scored.length) { search.ranked = base; return; }
+    scored.sort((a, b) =>
+      ((b.modelScore + KEYWORD_BLEND * b.score) - (a.modelScore + KEYWORD_BLEND * a.score)) ||
+      (a.basePos - b.basePos));
+    search.ranked = scored.concat(rest);
+    search.ranked.forEach((r, i) => { if (typeof r.modelScore === "number") r.moved = r.basePos - i; });
+  }
+
+  async function modelRerank(search) {
+    if (!config.rerank || search !== current || search.modelFailed) return;  // after a failure, retry on the next search
+    if (search.modelBusy) { search.modelAgain = true; return; }
+    search.modelBusy = true;
+    try {
+      let model;
+      try { model = await loadModel(); }
+      catch (e) {
+        const msg = (e && e.message) || String(e);
+        const why = /not found locally|Could not locate/i.test(msg)
+          ? "the model files aren't in the models folder next to this page; run get-model.sh"
+          : msg.replace(/\.$/, "");
+        search.modelFailed = true;
+        if (search === current) setModelLine("On-device model unavailable: " + escapeHtml(why) + ". Showing keyword order.", true);
+        return;
+      }
+      if (search !== current) return;
+      const t0 = performance.now();
+      const pool = search.baseRanked.slice(0, RERANK_POOL);
+      setModelPhase("reading", { total: pool.length });
+      const texts = await Promise.all(pool.map(passageFor));
+      if (search !== current) return;  // a newer search owns the status line now
+      setModelPhase(null);
+      const todo = [];
+      pool.forEach((r, i) => {
+        const prev = search.modelScores.get(r.src);
+        if (!prev || prev.text !== texts[i]) todo.push({ item: r.src, text: texts[i] });
+      });
+      if (todo.length) {
+        // Runs in the background thread; the page stays usable meanwhile.
+        const scores = await model.score(search.question, todo.map(c => c.text));
+        if (!scores || search !== current || !config.rerank) return;  // replaced, or switched off meanwhile
+        todo.forEach((c, k) => search.modelScores.set(c.item, { text: c.text, score: scores[k] }));
+        const total = search.modelScores.size;
+        modelInfo = `${total} results scored on this device in ${secs(performance.now() - t0)}`;
+      }
+      if (search !== current) return;
+      applyModelScores(search);
+      renderView();
+    } catch (e) {
+      search.modelFailed = true;
+      if (search === current) setModelLine("The on-device model failed: " + escapeHtml((e && e.message) || String(e)) + ". Showing keyword order.", true);
+    } finally {
+      search.modelBusy = false;
+      if (search.modelAgain && search === current) { search.modelAgain = false; modelRerank(search); }
+    }
+  }
+
+  function renderModelLine() {
+    if (!current || !config.rerank || !current.modelScores.size) return;
+    const toggle = `<button type="button" class="linklike" id="orderToggle">${current.showKeywordOrder ? "Show model order" : "Show keyword order"}</button>`;
+    setModelLine((current.showKeywordOrder
+      ? "Showing keyword order (before the on-device model). "
+      : `Reordered by the on-device model: ${escapeHtml(modelInfo)}. `) + toggle);
+  }
+
   // Filtering reuses the results already fetched: no new search.
   function renderView() {
     if (!current) return;
     renderBadges(current.perEndpoint, activeSource);
+    renderModelLine();
+    const ordered = current.showKeywordOrder ? current.baseRanked : current.ranked;
     const list = activeSource
-      ? current.ranked.filter(r => r.endpoint === activeSource)  // every result from that source
-      : current.ranked.slice(0, TOP_K);
+      ? ordered.filter(r => r.endpoint === activeSource)  // every result from that source
+      : ordered.slice(0, TOP_K);
     renderFilterLine(activeSource, list.length);
     renderResults(list, current.highlightTerms);
   }
@@ -1248,8 +1643,10 @@
     rerankTimer = setTimeout(() => {
       rerankTimer = null;
       if (search !== current) return;  // a newer search has started
-      search.ranked = rankResults(search.perEndpoint, search.variants, search.question, search.endpointsByName, search.emergency);
+      search.baseRanked = rankResults(search.perEndpoint, search.variants, search.question, search.endpointsByName, search.emergency);
+      applyModelScores(search);
       renderView();
+      modelRerank(search);  // scores any result that is new to the top of the list
     }, 0);
   }
 
@@ -1281,6 +1678,7 @@
     $("filterLine").innerHTML = "";
     $("notice").innerHTML = "";
     $("results").innerHTML = "";
+    setModelLine("");
 
     try {
       await catalogReady;
@@ -1301,9 +1699,13 @@
       if (seq !== searchSeq) return;
       recordOutcomes(perEndpoint);
       renderSourceList(); // a source may have just been marked as having no search index
+      const baseRanked = rankResults(perEndpoint, variants, question, endpointsByName, emergency);
       const search = {
         question, perEndpoint, variants, endpointsByName, emergency,
-        ranked: rankResults(perEndpoint, variants, question, endpointsByName, emergency),
+        baseRanked,               // keyword order
+        ranked: baseRanked,       // final order (keyword order until the model has scored)
+        modelScores: new Map(),   // source item -> { text, score }
+        showKeywordOrder: false,
         highlightTerms: [].concat(...variants)
       };
       current = search;
@@ -1317,6 +1719,7 @@
       renderNotice(perEndpoint);
       renderView();
       $("searchBtn").disabled = false;
+      modelRerank(search);  // runs alongside the title lookups below
 
       // Step 2: title lookups, started only now so they don't queue in front
       // of the full-text searches. Matches slot into the list when they arrive.
@@ -1396,6 +1799,28 @@
   $("thumbsInput").addEventListener("change", () => {
     config = { ...config, thumbnails: $("thumbsInput").checked };
     saveConfig(config);
+    renderView();
+  });
+
+  // Applies to the current results right away and is saved.
+  $("rerankInput").addEventListener("change", () => {
+    config = { ...config, rerank: $("rerankInput").checked };
+    saveConfig(config);
+    if (!current) return;
+    if (config.rerank) {
+      modelRerank(current);
+    } else {
+      current.ranked = current.baseRanked;
+      current.showKeywordOrder = false;
+      setModelPhase(null);
+      setModelLine("");
+      renderView();
+    }
+  });
+
+  $("modelLine").addEventListener("click", e => {
+    if (!e.target.closest("#orderToggle") || !current) return;
+    current.showKeywordOrder = !current.showKeywordOrder;
     renderView();
   });
 
